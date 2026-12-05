@@ -21,11 +21,20 @@ header check the browser will not let the page forge:
 
 No single check is sufficient on its own, which is why all four are here: older
 browsers omit ``Sec-Fetch-*``, and ``Origin`` is missing from same-origin GETs.
+
+``Origin`` wins when it is present. ``Sec-Fetch-Site`` describes the *site*
+relationship, and a site is scheme plus registrable domain — the port is not part
+of it. Your UI on ``http://localhost:5173`` talking to the service on
+``http://127.0.0.1:8765`` is therefore ``cross-site`` (different host names) and
+``http://127.0.0.1:3000`` talking to ``http://127.0.0.1:8765`` is ``same-site``,
+while the ``Origin`` check judges both the same way. Checking ``Sec-Fetch-Site``
+first would reject every origin you deliberately allow, so it is only consulted
+for requests that carry no ``Origin`` at all.
 """
 
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 from typing import Iterable, Mapping, Optional
 
@@ -35,6 +44,11 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 SAFE_SITES = frozenset({"same-origin", "same-site", "none"})
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 JSON_CONTENT_TYPE = "application/json"
+
+#: Longest reason echoed back in ``X-Guard-Reason``. The value contains the
+#: attacker's own header text; a cap keeps one request from producing a
+#: multi-megabyte response header.
+MAX_REASON = 200
 
 
 class Decision:
@@ -90,13 +104,10 @@ def check(method: str,
             return Decision(False, 403, "write without a Host header")
         return _ALLOW
     if host not in LOOPBACK_HOSTS:
-        return Decision(False, 403, f"host not loopback: {lowered.get('host')!r}")
-
-    site = lowered.get("sec-fetch-site", "")
-    if site and site not in SAFE_SITES:
-        return Decision(False, 403, f"cross-site request: sec-fetch-site={site!r}")
+        return Decision(False, 403, f"host not loopback: {_clip(lowered.get('host'))!r}")
 
     origin = lowered.get("origin", "")
+    site = lowered.get("sec-fetch-site", "")
     if origin:
         # A page loaded from file:// (or a sandboxed frame) sends "null"; treat it
         # like any other stranger. Everything else only counts when it is loopback.
@@ -105,14 +116,25 @@ def check(method: str,
         if origin.rstrip("/") not in {o.rstrip("/") for o in trusted_origins}:
             origin_host = _host_port(origin.split("://", 1)[-1])
             if origin_host not in LOOPBACK_HOSTS:
-                return Decision(False, 403, f"untrusted origin: {origin!r}")
+                return Decision(False, 403, f"untrusted origin: {_clip(origin)!r}")
+    elif site and site not in SAFE_SITES:
+        # No Origin to judge by, so fall back to the coarse site relationship.
+        # Browsers send Sec-Fetch-Site on every request they make; a cross-site
+        # one without an Origin is a GET (subresource, image, navigation).
+        return Decision(False, 403, f"cross-site request: sec-fetch-site={_clip(site)!r}")
 
     if require_json and is_write:
         ctype = lowered.get("content-type", "").split(";", 1)[0].strip().lower()
         if ctype != JSON_CONTENT_TYPE:
-            return Decision(False, 415, f"write requires application/json, got {ctype!r}")
+            return Decision(False, 415, f"write requires application/json, got {_clip(ctype)!r}")
 
     return _ALLOW
+
+
+def _clip(value: str) -> str:
+    """Shorten attacker-controlled text before it reaches a log line or header."""
+    text = str(value)
+    return text if len(text) <= MAX_REASON else text[:MAX_REASON] + "…"
 
 
 class LoopbackOnly:
@@ -144,9 +166,18 @@ class LoopbackOnly:
         self.send_response(decision.status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("X-Guard-Reason", decision.reason)
+        # The body has a length, so say so: without Content-Length a keep-alive
+        # connection has no way to know where the refusal ends, and the client
+        # (or a proxy) waits for a response that will never be completed. Sending
+        # it also lets us close the connection afterwards, which drops whatever
+        # request body the refused POST was still uploading.
+        self.send_header("Content-Length", str(len(decision.reason.encode("utf-8", "replace"))))
+        self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.write(decision.reason.encode("utf-8", "replace"))
+            self.wfile.flush()
         except Exception:                    # peer already gone
             pass
+        self.close_connection = True
         return False
