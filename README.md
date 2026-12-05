@@ -57,9 +57,18 @@ if not decision.allowed:
 | Header | Refuse when | Stops |
 | --- | --- | --- |
 | `Host` | not `127.0.0.1`, `localhost`, `[::1]`, or empty/missing on a write | DNS rebinding |
-| `Sec-Fetch-Site` | `cross-site` (when present) | another page's request |
 | `Origin` | not loopback, or `null` | cross-origin `fetch`/form posts |
+| `Sec-Fetch-Site` | `cross-site`, **only when there is no `Origin`** | another page's request |
 | `Content-Type` | write without `application/json` | cross-origin form posts |
+
+`Origin` is checked before `Sec-Fetch-Site` on purpose. `Sec-Fetch-Site` describes
+the *site*, and a site is scheme plus registrable domain — the port is not part of
+it. Your dev UI on `http://localhost:5173` calling the service on
+`http://127.0.0.1:8765` is therefore `cross-site` (different host names), and a
+page on `http://127.0.0.1:3000` calling `http://127.0.0.1:8765` is `same-site`
+even though nothing about it is trusted. Judging by `Origin` first treats both the
+same way, and `Sec-Fetch-Site` is left for the requests that carry no `Origin` at
+all — which is exactly the cross-site GET the read path cannot otherwise see.
 
 No single check is enough. `Sec-Fetch-*` is missing from older browsers, `Origin`
 is omitted on same-origin GETs, and a cross-origin `fetch` with
@@ -69,11 +78,11 @@ writes: an HTML form cannot send that media type, so the drive-by request fails
 before your handler sees it.
 
 `trusted_origins` exists for the case where your own UI is served from a real
-host during development:
+host, or a different port, during development:
 
 ```python
 class Handler(LoopbackOnly, BaseHTTPRequestHandler):
-    trusted_origins = ("https://demo.example",)
+    trusted_origins = ("https://demo.example", "http://localhost:5173")
 ```
 
 ## What this does not cover
@@ -127,11 +136,14 @@ class Handler(LoopbackOnly, BaseHTTPRequestHandler):
 
 ## Status
 
-0.1.3 — on PyPI (`pip install localhost-guard`); 0.1.1 and 0.1.0 are yanked.
-0.1.1 silently ignored `guard(write=True)` on `GET`; 0.1.0 additionally carried
-the pre-release README. 0.1.3 only documents that `write=True` plus the default
-`require_json=True` rejects navigation-style GETs with 415, so the two flags go
-together. Trusted Publishing (OIDC) does the upload,
+0.1.4 — on PyPI (`pip install localhost-guard`); 0.1.1 and 0.1.0 are yanked.
+0.1.4 checks `Origin` before `Sec-Fetch-Site`, because a dev UI on another port
+(`localhost:5173` → `127.0.0.1:8765`) is `cross-site` by the spec's definition of
+a site and was rejected before `trusted_origins` was ever consulted; it also gives
+a refused request a `Content-Length` and closes the connection, so a keep-alive
+client no longer hangs waiting for a body that never comes. 0.1.1 silently
+ignored `guard(write=True)` on `GET`; 0.1.0 additionally carried the pre-release
+README. Trusted Publishing (OIDC) does the upload,
 so no token lives in this repository. Tags (`v*`) build sdist + wheel and attach
 them to the GitHub release.
 
@@ -141,8 +153,9 @@ them to the GitHub release.
 python -m pytest -q
 ```
 
-Nineteen cases: the unit checks, plus a real `ThreadingHTTPServer` on an ephemeral
-port to prove the mixin writes 403 for a cross-site POST and 415 for a form post.
+Thirty-two cases: the unit checks, plus a real `ThreadingHTTPServer` on an
+ephemeral port to prove the mixin writes 403 for a cross-site POST, 415 for a form
+post, and a properly delimited response for both.
 
 ## Licence
 

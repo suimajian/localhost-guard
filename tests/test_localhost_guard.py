@@ -269,3 +269,78 @@ def test_readme_status_names_the_current_version():
     assert mod.__version__ in status.group(1), (
         f"README Status does not mention {mod.__version__}: {status.group(1)[:80]!r}"
     )
+
+
+# --- regressions -------------------------------------------------------------
+
+
+def test_trusted_origin_survives_cross_site_sec_fetch():
+    """A dev UI on another port is cross-site, but is still the origin we allow.
+
+    Sec-Fetch-Site is scheme + registrable domain, so localhost:5173 calling
+    127.0.0.1:8765 is "cross-site" even though both are loopback. Judging it
+    before Origin made trusted_origins unreachable from a real browser.
+    """
+    d = check("POST", {"Host": "127.0.0.1:8765",
+                       "Origin": "http://localhost:5173",
+                       "Sec-Fetch-Site": "cross-site",
+                       "Content-Type": "application/json"},
+              trusted_origins=("http://localhost:5173",))
+    assert d.allowed, d
+
+
+def test_loopback_origin_survives_cross_site_sec_fetch():
+    d = check("POST", {"Host": "127.0.0.1:8765",
+                       "Origin": "http://127.0.0.1:5173",
+                       "Sec-Fetch-Site": "cross-site",
+                       "Content-Type": "application/json"})
+    assert d.allowed, d
+
+
+def test_cross_site_still_rejected_when_origin_is_absent():
+    """No Origin to judge by: the site header is the remaining signal."""
+    d = check("GET", {"Host": "127.0.0.1:8080", "Sec-Fetch-Site": "cross-site"})
+    assert not d.allowed and d.status == 403
+
+
+def test_evil_origin_is_rejected_even_with_same_site_sec_fetch():
+    """Same-site says nothing about the origin; a rebinding page proves why."""
+    d = check("POST", {"Host": "127.0.0.1:8080",
+                       "Origin": "https://evil.example",
+                       "Sec-Fetch-Site": "same-site",
+                       "Content-Type": "application/json"})
+    assert not d.allowed and "untrusted origin" in d.reason
+
+
+def test_reason_is_capped():
+    huge = "https://" + "a" * 5000 + ".example"
+    d = check("GET", {"Host": "127.0.0.1:8080", "Origin": huge})
+    assert not d.allowed
+    assert len(d.reason) < 400, "the reason is echoed in a header; it must not grow with input"
+
+
+def test_server_refusal_is_delimited(server):
+    """A refusal must not leave a keep-alive client waiting for a body.
+
+    Without Content-Length the client reads until the connection closes; the
+    server kept it open, so the request hung instead of returning 415.
+    """
+    import socket
+
+    sock = socket.create_connection(("127.0.0.1", server), timeout=5)
+    try:
+        sock.sendall(b"POST /api HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                     b"Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nabcd" % server)
+        chunks = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        sock.close()
+    raw = b"".join(chunks)
+    assert raw.startswith(b"HTTP/1.") and b" 415 " in raw[:40], raw[:120]
+    head, _, body = raw.partition(b"\r\n\r\n")
+    assert b"content-length:" in head.lower(), head
+    assert body == b"write requires application/json, got 'text/plain'"
