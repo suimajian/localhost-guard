@@ -136,8 +136,15 @@ class Handler(LoopbackOnly, BaseHTTPRequestHandler):
 
 ## Status
 
-0.1.5 — on PyPI (`pip install localhost-guard`); 0.1.1 and 0.1.0 are yanked.
-0.1.5 fixes a refusal that never arrived: the `X-Guard-Reason` header is written
+0.1.6 — on PyPI (`pip install localhost-guard`); 0.1.1 and 0.1.0 are yanked.
+0.1.6 hardens the `Origin` parse and gives `Decision` value semantics. An
+`Origin` with no scheme is now read as a bare host instead of being compared
+whole, a `userinfo@host` authority no longer counts as loopback, a path on a
+loopback origin is ignored rather than making it untrusted, and a trusted entry
+matches regardless of case or a trailing slash. `Decision` compares and hashes by
+value, so two identical refusals are `==`. The reason scrub also drops CR/LF
+before truncating and accepts `bytes` headers. 0.1.5 fixes a refusal that never
+arrived: the `X-Guard-Reason` header is written
 with `latin-1`, and the cap on that header appended a `…`, so any Origin longer
 than 200 characters — or any non-ASCII Origin at all — raised
 `UnicodeEncodeError` inside `send_header`, after the status line was already

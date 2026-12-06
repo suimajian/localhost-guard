@@ -34,7 +34,7 @@ for requests that carry no ``Origin`` at all.
 
 from __future__ import annotations
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 from typing import Iterable, Mapping, Optional
 
@@ -72,6 +72,20 @@ class Decision:
     def __bool__(self) -> bool:
         return self.allowed
 
+    def __eq__(self, other: object) -> bool:
+        # Value semantics, because the only two interesting outcomes are the
+        # module-level _ALLOW and "refused". Without this, ``check(...) ==
+        # check(...)`` was False for two identical refusals, which made the
+        # natural assertion in a test (and any dedup in a caller) silently
+        # wrong.
+        if not isinstance(other, Decision):
+            return NotImplemented
+        return (self.allowed, self.status, self.reason) == (
+            other.allowed, other.status, other.reason)
+
+    def __hash__(self) -> int:
+        return hash((self.allowed, self.status, self.reason))
+
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Decision(allowed={self.allowed!r}, status={self.status!r}, reason={self.reason!r})"
 
@@ -85,6 +99,37 @@ def _host_port(host_header: str) -> str:
         end = host.find("]")
         return host[: end + 1] if end != -1 else host
     return host.split(":", 1)[0]
+
+
+def _origin_host(origin: str) -> str:
+    """Host part of an ``Origin`` header value.
+
+    ``Origin`` is a serialized origin — ``scheme://host[:port]`` — but browsers
+    have shipped bare hosts, and a hostile page controls the string it sends.
+    A value with no ``://`` is therefore read as a bare host rather than passed
+    through whole, so ``Origin: 127.0.0.1`` cannot smuggle a path or a userinfo
+    section past the loopback test.
+    """
+    value = origin.strip()
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    # Drop userinfo and any path/query/fragment: only the authority matters.
+    value = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in value:
+        value = value.rsplit("@", 1)[1]
+    return _host_port(value)
+
+
+def _normalise_origins(trusted_origins: Iterable[str]) -> frozenset:
+    """Lower-case and de-slash the allow-list once per call.
+
+    ``check`` used to rebuild this set inside the ``if origin:`` branch, i.e. on
+    every request that carried an Origin. The common case is an empty allow-list,
+    and that is answered without touching the iterable at all.
+    """
+    if not trusted_origins:
+        return frozenset()
+    return frozenset(o.strip().lower().rstrip("/") for o in trusted_origins)
 
 
 def check(method: str,
@@ -121,8 +166,8 @@ def check(method: str,
         # like any other stranger. Everything else only counts when it is loopback.
         if origin == "null":
             return Decision(False, 403, "opaque origin")
-        if origin.rstrip("/") not in {o.rstrip("/") for o in trusted_origins}:
-            origin_host = _host_port(origin.split("://", 1)[-1])
+        if origin.rstrip("/") not in _normalise_origins(trusted_origins):
+            origin_host = _origin_host(origin)
             if origin_host not in LOOPBACK_HOSTS:
                 return Decision(False, 403, f"untrusted origin: {_clip(origin)!r}")
     elif site and site not in SAFE_SITES:
@@ -139,7 +184,7 @@ def check(method: str,
     return _ALLOW
 
 
-def _clip(value: str) -> str:
+def _clip(value: object) -> str:
     """Shorten attacker-controlled text before it reaches a log line or header.
 
     Two things have to be true of the result: it must be short, and it must
@@ -153,7 +198,13 @@ def _clip(value: str) -> str:
     header line (``\\r\\n``) turns one log entry into two, the second of which the
     attacker wrote. Nothing outside printable ASCII is kept.
     """
-    text = str(value)
+    text = value if isinstance(value, str) else (
+        value.decode("latin-1", "replace") if isinstance(value, (bytes, bytearray))
+        else str(value))
+    # Drop CR/LF first: truncating before scrubbing could leave a lone "\r" at
+    # the cap boundary, and the scrub below would turn it into "?" — harmless,
+    # but it hides the fact that the input was a header-injection attempt.
+    text = text.replace("\r", "").replace("\n", "")
     if len(text) > MAX_REASON:
         text = text[:MAX_REASON] + "..."
     # Encode the *whole* result, not just the tail: the cap can cut in the middle

@@ -405,3 +405,58 @@ def test_server_refusal_is_delimited(server):
     head, _, body = raw.partition(b"\r\n\r\n")
     assert b"content-length:" in head.lower(), head
     assert body == b"write requires application/json, got 'text/plain'"
+
+
+# --- regressions found while reviewing 0.1.5 ---------------------------------
+
+
+def test_decision_compares_by_value():
+    assert Decision(False, 403, "x") == Decision(False, 403, "x")
+    assert Decision(False, 403, "x") != Decision(False, 403, "y")
+    assert Decision(True) != Decision(False)
+    assert Decision(True) != "allowed"          # no cross-type equality
+
+
+def test_decision_is_hashable():
+    assert len({Decision(True), Decision(True), Decision(False, 403, "x")}) == 2
+
+
+def test_origin_without_scheme_is_judged_by_its_host():
+    # A hostile page can send any Origin string. Without a "://" this used to be
+    # treated as a single opaque host token, so the whole value had to match
+    # LOOPBACK_HOSTS verbatim -- but a bare loopback host must still be allowed.
+    assert check("POST", {"Host": "127.0.0.1:8080", "Origin": "127.0.0.1",
+                          "Content-Type": "application/json"}).allowed
+    d = check("POST", {"Host": "127.0.0.1:8080", "Origin": "evil.example:80",
+                       "Content-Type": "application/json"})
+    assert not d.allowed
+
+
+def test_origin_userinfo_does_not_count_as_loopback():
+    d = check("POST", {"Host": "127.0.0.1:8080",
+                       "Origin": "http://127.0.0.1@evil.example",
+                       "Content-Type": "application/json"})
+    assert not d.allowed and d.status == 403
+
+
+def test_origin_path_is_ignored_when_judging_the_host():
+    assert check("POST", {"Host": "127.0.0.1:8080",
+                          "Origin": "http://localhost:5173/some/page",
+                          "Content-Type": "application/json"}).allowed
+
+
+def test_trusted_origin_match_is_case_and_slash_insensitive():
+    assert check("POST", {"Host": "127.0.0.1:8080", "Origin": "https://demo.example/",
+                          "Content-Type": "application/json"},
+                 trusted_origins=("HTTPS://DEMO.EXAMPLE",)).allowed
+
+
+def test_clip_never_emits_a_header_break():
+    from localhost_guard import _clip
+    out = _clip("evil\r\nX-Injected: 1")
+    assert "\r" not in out and "\n" not in out
+
+
+def test_clip_accepts_bytes():
+    from localhost_guard import _clip
+    assert _clip(b"evil.example") == "evil.example"
