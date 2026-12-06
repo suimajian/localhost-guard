@@ -34,7 +34,7 @@ for requests that carry no ``Origin`` at all.
 
 from __future__ import annotations
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 from typing import Iterable, Mapping, Optional
 
@@ -49,6 +49,14 @@ JSON_CONTENT_TYPE = "application/json"
 #: attacker's own header text; a cap keeps one request from producing a
 #: multi-megabyte response header.
 MAX_REASON = 200
+
+#: Stand-in for anything that cannot go back out verbatim. The reason is written
+#: with :meth:`BaseHTTPRequestHandler.send_header`, which encodes with latin-1 and
+#: *strict*: a single ``…`` or a non-ASCII host in the echoed value raised
+#: ``UnicodeEncodeError`` in the middle of the refusal, so the client got no
+#: response at all and the connection hung until it timed out. ASCII-only output
+#: is the fix; the cap and the control-character scrub both stay.
+_NON_ASCII = "?"
 
 
 class Decision:
@@ -132,9 +140,28 @@ def check(method: str,
 
 
 def _clip(value: str) -> str:
-    """Shorten attacker-controlled text before it reaches a log line or header."""
+    """Shorten attacker-controlled text before it reaches a log line or header.
+
+    Two things have to be true of the result: it must be short, and it must
+    survive ``send_header``. That method encodes latin-1 strictly, so the
+    original ``text[:MAX_REASON] + "…"`` raised ``UnicodeEncodeError`` for *every*
+    refusal whose reason was longer than the cap — the ellipsis itself was the
+    unencodable character. The client saw no response and the connection hung.
+    A non-ASCII ``Origin`` (``http://中文.example``) did the same at any length.
+
+    Control characters are scrubbed as well: the reason is logged, and a folded
+    header line (``\\r\\n``) turns one log entry into two, the second of which the
+    attacker wrote. Nothing outside printable ASCII is kept.
+    """
     text = str(value)
-    return text if len(text) <= MAX_REASON else text[:MAX_REASON] + "…"
+    if len(text) > MAX_REASON:
+        text = text[:MAX_REASON] + "..."
+    # Encode the *whole* result, not just the tail: the cap can cut in the middle
+    # of a multi-byte character, and half of one is still unencodable.
+    return "".join(
+        ch if " " <= ch <= "~" else _NON_ASCII
+        for ch in text
+    )
 
 
 class LoopbackOnly:

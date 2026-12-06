@@ -136,7 +136,14 @@ class Handler(LoopbackOnly, BaseHTTPRequestHandler):
 
 ## Status
 
-0.1.4 — on PyPI (`pip install localhost-guard`); 0.1.1 and 0.1.0 are yanked.
+0.1.5 — on PyPI (`pip install localhost-guard`); 0.1.1 and 0.1.0 are yanked.
+0.1.5 fixes a refusal that never arrived: the `X-Guard-Reason` header is written
+with `latin-1`, and the cap on that header appended a `…`, so any Origin longer
+than 200 characters — or any non-ASCII Origin at all — raised
+`UnicodeEncodeError` inside `send_header`, after the status line was already
+sent. The client got zero bytes and hung until it timed out, which is worse than
+either allowing or refusing. The cap is now ASCII-only and strips control
+characters, so the reason can always be written and never carries a newline.
 0.1.4 checks `Origin` before `Sec-Fetch-Site`, because a dev UI on another port
 (`localhost:5173` → `127.0.0.1:8765`) is `cross-site` by the spec's definition of
 a site and was rejected before `trusted_origins` was ever consulted; it also gives
@@ -153,9 +160,11 @@ them to the GitHub release.
 python -m pytest -q
 ```
 
-Thirty-two cases: the unit checks, plus a real `ThreadingHTTPServer` on an
+Thirty-six cases: the unit checks, plus a real `ThreadingHTTPServer` on an
 ephemeral port to prove the mixin writes 403 for a cross-site POST, 415 for a form
-post, and a properly delimited response for both.
+post, and a properly delimited response for both — including one that sends a
+600-character Origin through a socket and asserts a status line actually comes
+back.
 
 ## Licence
 

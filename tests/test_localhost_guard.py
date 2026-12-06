@@ -319,6 +319,67 @@ def test_reason_is_capped():
     assert len(d.reason) < 400, "the reason is echoed in a header; it must not grow with input"
 
 
+def test_capped_reason_stays_latin1_encodable():
+    """The cap must not introduce a character ``send_header`` cannot encode.
+
+    The old truncation appended ``…`` (U+2026). ``send_header`` encodes latin-1
+    strictly, so *every* refusal with an over-long reason raised
+    ``UnicodeEncodeError`` inside ``guard()``: no response reached the client and
+    the connection hung. Capping the length is not enough; the result has to be
+    encodable.
+    """
+    huge = "https://" + "a" * 5000 + ".example"
+    d = check("GET", {"Host": "127.0.0.1:8080", "Origin": huge})
+    d.reason.encode("latin-1")           # raises if the fix regresses
+    assert all(" " <= ch <= "~" for ch in d.reason), d.reason[-40:]
+
+
+def test_non_ascii_origin_does_not_break_the_refusal():
+    """A non-ASCII Origin is still a stranger, and refusing it must not throw."""
+    for origin in ("http://\u4e2d\u6587.example", "http://evil.example/\u4e2d\u6587"):
+        d = check("GET", {"Host": "127.0.0.1:8080", "Origin": origin})
+        assert not d.allowed
+        d.reason.encode("latin-1")
+
+
+def test_reason_has_no_control_characters():
+    """A folded header line must not smuggle a second entry into the log.
+
+    ``Origin: http://evil.example/\\r\\n X-Injected: yes`` arrives as one header
+    value; echoing it verbatim puts the attacker's text at the start of a line in
+    whatever log consumes the reason.
+    """
+    d = check("GET", {"Host": "127.0.0.1:8080",
+                      "Origin": "http://evil.example/\r\n X-Injected: yes"})
+    assert not d.allowed
+    assert "\r" not in d.reason and "\n" not in d.reason, d.reason
+    d.reason.encode("latin-1")
+
+
+def test_server_answers_an_over_long_origin(server):
+    """End to end: the client gets a 403, not a hung connection."""
+    import socket
+
+    sock = socket.create_connection(("127.0.0.1", server), timeout=5)
+    try:
+        sock.sendall(b"POST /api HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                     b"Origin: http://evil.example/%s\r\n"
+                     b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+                     % (server, b"a" * 400))
+        chunks = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        sock.close()
+    raw = b"".join(chunks)
+    assert raw.startswith(b"HTTP/1.") and b" 403 " in raw[:40], raw[:120]
+    head = raw.partition(b"\r\n\r\n")[0]
+    assert b"x-guard-reason:" in head.lower(), head
+
+
 def test_server_refusal_is_delimited(server):
     """A refusal must not leave a keep-alive client waiting for a body.
 
