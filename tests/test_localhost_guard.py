@@ -439,9 +439,16 @@ def test_origin_userinfo_does_not_count_as_loopback():
     assert not d.allowed and d.status == 403
 
 
-def test_origin_path_is_ignored_when_judging_the_host():
+def test_origin_with_path_is_malformed():
+    # A serialized Origin has no path. 0.1.6 trimmed it and judged the host;
+    # strict parsing refuses instead of guessing which part was meant.
+    d = check("POST", {"Host": "127.0.0.1:8080",
+                       "Origin": "http://localhost:5173/some/page",
+                       "Content-Type": "application/json"})
+    assert not d.allowed and d.status == 403
+    # ...but the single trailing slash some clients send still works.
     assert check("POST", {"Host": "127.0.0.1:8080",
-                          "Origin": "http://localhost:5173/some/page",
+                          "Origin": "http://localhost:5173/",
                           "Content-Type": "application/json"}).allowed
 
 
@@ -460,3 +467,217 @@ def test_clip_never_emits_a_header_break():
 def test_clip_accepts_bytes():
     from localhost_guard import _clip
     assert _clip(b"evil.example") == "evil.example"
+
+
+# --- regressions fixed in 0.1.7 ---------------------------------------------
+
+
+class _DupHeaders:
+    """Mapping whose items() yields a critical header twice, like
+    email.message.Message does for a request that carried two Host lines."""
+
+    def __init__(self, pairs):
+        self._pairs = pairs
+
+    def items(self):
+        return list(self._pairs)
+
+
+def test_duplicate_critical_headers_are_refused():
+    for pairs in (
+        [("Host", "evil.example"), ("host", "127.0.0.1")],
+        [("Host", "127.0.0.1"), ("Origin", "https://evil.example"),
+         ("origin", "http://127.0.0.1")],
+        [("Host", "127.0.0.1"), ("Content-Type", "text/plain"),
+         ("content-type", "application/json")],
+        [("Host", "127.0.0.1"), ("Sec-Fetch-Site", "cross-site"),
+         ("sec-fetch-site", "same-origin")],
+    ):
+        d = check("POST", _DupHeaders(pairs))
+        assert not d.allowed and d.status == 403, pairs
+        assert "duplicate" in d.reason
+
+
+def test_duplicate_non_critical_headers_are_tolerated():
+    d = check("GET", _DupHeaders([("Host", "127.0.0.1"),
+                                  ("X-Trace", "1"), ("x-trace", "2")]))
+    assert d.allowed
+
+
+def test_read_without_host_still_checks_origin_and_site():
+    assert not check("GET", {"Origin": "https://evil.example"}).allowed
+    assert not check("GET", {"Sec-Fetch-Site": "cross-site"}).allowed
+    assert check("GET", {"Origin": "http://127.0.0.1:5173"}).allowed
+    assert check("GET", {"Sec-Fetch-Site": "same-origin"}).allowed
+    assert check("GET", {}).allowed          # plain old client still works
+
+
+def test_malformed_host_is_refused_for_reads_and_writes():
+    for host in ("::1", ":8080", "", "  ", "127.0.0.1:evil", "127.0.0.1:0",
+                 "127.0.0.1:65536", "127.0.0.1:8080:extra", "[::1]evil",
+                 "[::1]@evil.example", "[::1", "user@127.0.0.1", "127.0.0.1/x"):
+        for method in ("GET", "POST"):
+            d = check(method, {"Host": host, "Content-Type": "application/json"})
+            assert not d.allowed and d.status == 403, (method, host, d)
+
+
+def test_ipv6_loopback_forms():
+    assert check("GET", {"Host": "[::1]:8080"}).allowed
+    assert check("GET", {"Host": "[0:0:0:0:0:0:0:1]"}).allowed
+    assert not check("GET", {"Host": "[::2]"}).allowed
+
+
+def test_require_signal_closes_the_fail_open_gap():
+    headers = {"Host": "127.0.0.1:8080", "Content-Type": "multipart/form-data"}
+    # Default stays fail-open (curl sends no signal) ...
+    assert check("POST", headers, require_json=False).allowed
+    # ... but strict mode refuses a signal-less write.
+    d = check("POST", headers, require_json=False, require_signal=True)
+    assert not d.allowed and d.status == 403
+    # A safe signal satisfies it; reads are unaffected.
+    assert check("POST", {**headers, "Sec-Fetch-Site": "same-origin"},
+                 require_json=False, require_signal=True).allowed
+    assert check("POST", {**headers, "Origin": "http://127.0.0.1:5173"},
+                 require_json=False, require_signal=True).allowed
+    assert check("GET", {"Host": "127.0.0.1:8080"}, require_signal=True).allowed
+    # State-changing GET: write=True + require_signal is the documented combo.
+    assert not check("GET", {"Host": "127.0.0.1:8080"}, write=True,
+                     require_json=False, require_signal=True).allowed
+
+
+def test_decision_is_immutable():
+    import dataclasses
+
+    d = check("GET", {"Host": "127.0.0.1"})
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        d.allowed = False
+    # The shared allow instance cannot be poisoned for later calls.
+    assert check("GET", {"Host": "127.0.0.1"}).allowed
+
+
+def test_malformed_origin_is_refused():
+    for origin in ("foo://127.0.0.1", "http://evil@127.0.0.1",
+                   "http://127.0.0.1:80:80", "http://[::1]evil",
+                   "http://127.0.0.1?x=1", "http://127.0.0.1#frag",
+                   "127.0.0.1/path", "http://127.0.0.1:evil"):
+        d = check("POST", {"Host": "127.0.0.1:8080", "Origin": origin,
+                           "Content-Type": "application/json"})
+        assert not d.allowed and d.status == 403, (origin, d)
+
+
+def test_trusted_origin_normalisation_is_symmetric():
+    headers = {"Host": "127.0.0.1:8080", "Content-Type": "application/json"}
+    # Upper-case request Origin against a lower-case entry (the old asymmetry).
+    assert check("POST", {**headers, "Origin": "HTTPS://DEMO.EXAMPLE"},
+                 trusted_origins=("https://demo.example",)).allowed
+    # Default port is the same origin on either side.
+    assert check("POST", {**headers, "Origin": "https://demo.example:443"},
+                 trusted_origins=("https://demo.example",)).allowed
+    assert check("POST", {**headers, "Origin": "https://demo.example"},
+                 trusted_origins=("https://demo.example:443/",)).allowed
+
+
+def test_trusted_origins_single_string_is_a_type_error():
+    with pytest.raises(TypeError):
+        check("POST", {"Host": "127.0.0.1", "Origin": "https://demo.example",
+                       "Content-Type": "application/json"},
+              trusted_origins="https://demo.example")
+
+
+def test_trusted_origins_bad_entry_is_a_value_error():
+    for bad in ("demo.example", "https://demo.example/path",
+                "ftp://demo.example", "https://user@demo.example"):
+        with pytest.raises(ValueError):
+            check("GET", {"Host": "127.0.0.1"}, trusted_origins=(bad,))
+
+
+def test_method_is_stripped_and_validated():
+    headers = {"Host": "127.0.0.1:8080", "Content-Type": "text/plain"}
+    assert check(" POST ", headers).status == 415     # judged as a write
+    assert check("post", headers).status == 415
+    for bad in ("", "PO ST", "POST\r\nX: y", "P@ST"):
+        d = check(bad, {"Host": "127.0.0.1"})
+        assert not d.allowed and d.status == 403, bad
+    with pytest.raises(TypeError):
+        check(None, {"Host": "127.0.0.1"})
+
+
+def test_header_input_types_are_enforced():
+    with pytest.raises(TypeError):
+        check("GET", {"Host": b"127.0.0.1"})
+    with pytest.raises(TypeError):
+        check("GET", {b"Host": "127.0.0.1"})
+    with pytest.raises(TypeError):
+        check("GET", None)
+
+
+def test_sec_fetch_site_is_case_and_space_insensitive():
+    assert check("GET", {"Host": "127.0.0.1",
+                         "Sec-Fetch-Site": " Same-Origin "}).allowed
+    assert not check("GET", {"Host": "127.0.0.1",
+                             "Sec-Fetch-Site": "CROSS-SITE"}).allowed
+
+
+def _refusal(method="POST"):
+    import io
+
+    class Request(LoopbackOnly):
+        command = method
+
+        def __init__(self):
+            self.headers = {"Host": "evil.example"}
+            self.sent = None
+            self.response_headers = {}
+            self.body = io.BytesIO()
+            self.close_connection = False
+
+        def send_response(self, code, message=None):
+            self.sent = code
+
+        def send_header(self, name, value):
+            self.response_headers[name] = value
+
+        def end_headers(self):
+            pass
+
+        @property
+        def wfile(self):
+            return self.body
+
+    request = Request()
+    assert request.guard() is False
+    return request
+
+
+def test_refusal_response_is_hardened():
+    request = _refusal()
+    assert request.response_headers["X-Content-Type-Options"] == "nosniff"
+    assert request.response_headers["Cache-Control"] == "no-store"
+    assert int(request.response_headers["Content-Length"]) == len(request.body.getvalue())
+    assert request.close_connection is True
+
+
+def test_refusal_to_head_has_no_body():
+    request = _refusal(method="HEAD")
+    assert request.body.getvalue() == b""
+    # Length still advertises what a GET would have carried.
+    assert int(request.response_headers["Content-Length"]) > 0
+
+
+def test_server_refuses_duplicate_host(server):
+    import socket
+
+    sock = socket.create_connection(("127.0.0.1", server), timeout=5)
+    try:
+        sock.sendall(b"GET /api HTTP/1.1\r\nHost: evil.example\r\n"
+                     b"Host: 127.0.0.1:%d\r\nConnection: close\r\n\r\n" % server)
+        chunks = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        sock.close()
+    raw = b"".join(chunks)
+    assert raw.startswith(b"HTTP/1.") and b" 403 " in raw[:40], raw[:120]

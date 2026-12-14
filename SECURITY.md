@@ -22,14 +22,26 @@ Please include: affected version or commit, a minimal reproducer, the platform,
 and what an attacker gains. If the issue is in a dependency rather than in this
 code, say so — it still helps.
 
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| 0.1.7 | yes |
+| < 0.1.7 | no — upgrade; parsing was more permissive and signal-less writes failed open |
+
 ## Scope
 
-In scope: anything that lets a caller recover a secret, bypass a check this
-library documents, or write/modify data outside what the API promises.
+In scope: anything that lets a web page drive a loopback service past the
+documented checks — a bypass of the `Host`, `Origin`, `Sec-Fetch-Site` or
+`Content-Type` rules (including duplicate-header and malformed-authority
+parsing differences), a refusal response that can be turned into header or
+log injection, or a flaw in the release pipeline that could ship a build
+nobody reviewed.
 
-Out of scope: issues that require an attacker who already runs code as the same
-Windows user (DPAPI and file permissions are not a boundary against that), and
-denial of service on a service you control the machine for.
+Out of scope: a local process running as any user on the same machine (it can
+forge every header; this is a browser threat model, not an OS one), a service
+bound to a non-loopback interface, a handler that never calls `guard()`, and
+denial of service on a machine you control.
 
 ## No bug bounty
 
